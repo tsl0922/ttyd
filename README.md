@@ -32,6 +32,7 @@ ttyd is a simple command-line tool for sharing terminal over the web.
 ## Install on Linux
 
 - Install on Debian/Ubuntu: `sudo apt install ttyd`
+- Install on openSUSE: `sudo zypper install ttyd`
 - Install the snap: `sudo snap install ttyd --classic`
 - Install on OpenWrt: `opkg install ttyd`
 - Install on Gentoo: clone the [repo](https://bitbucket.org/mgpagano/ttyd/src/master) and follow the directions [here](https://wiki.gentoo.org/wiki/Custom_repository#Creating_a_local_repository).
