@@ -11,14 +11,40 @@ BUILD_ROOT="${BUILD_ROOT:-/opt/build}"
 BUILD_TARGET="${BUILD_TARGET:-x86_64}"
 
 ZLIB_VERSION="${ZLIB_VERSION:-1.3.2}"
+ZLIB_SHA256="${ZLIB_SHA256:-$([ "${ZLIB_VERSION}" = "1.3.2" ] && echo "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16" || true)}"
 JSON_C_VERSION="${JSON_C_VERSION:-0.18}"
+JSON_C_SHA256="${JSON_C_SHA256:-$([ "${JSON_C_VERSION}" = "0.18" ] && echo "876ab046479166b869afc6896d288183bbc0e5843f141200c677b3e8dfb11724" || true)}"
 OPENSSL_VERSION="${OPENSSL_VERSION:-3.6.1}"
+OPENSSL_SHA256="${OPENSSL_SHA256:-$([ "${OPENSSL_VERSION}" = "3.6.1" ] && echo "b1bfedcd5b289ff22aee87c9d600f515767ebf45f77168cb6d64f231f518a82e" || true)}"
 LIBUV_VERSION="${LIBUV_VERSION:-1.52.1}"
+LIBUV_SHA256="${LIBUV_SHA256:-$([ "${LIBUV_VERSION}" = "1.52.1" ] && echo "66d511b9e6e334c0e62279eb234fbfb2b3110b1479c09b95b44c7afca8cff9e7" || true)}"
 LIBWEBSOCKETS_VERSION="${LIBWEBSOCKETS_VERSION:-4.5.7}"
+LIBWEBSOCKETS_SHA256="${LIBWEBSOCKETS_SHA256:-$([ "${LIBWEBSOCKETS_VERSION}" = "4.5.7" ] && echo "d08df7634da0a377a4e077400ed6b2d1d25cf0b239e89397cd39432c5eb437ac" || true)}"
+
+CURL_OPTS=(--fail --silent --show-error --location --retry 4 --retry-delay 2 --retry-all-errors)
+
+fetch_tarball() {
+    local url="$1"
+    local sha256="$2"
+    local dest_dir="$3"
+    local strip="${4:-0}"
+    local tmpfile
+    tmpfile="$(mktemp)"
+    curl "${CURL_OPTS[@]}" -o "${tmpfile}" "${url}"
+    if [ -n "${sha256}" ]; then
+        echo "${sha256}  ${tmpfile}" | sha256sum -c -
+    fi
+    if [ "${strip}" -gt 0 ]; then
+        tar xzf "${tmpfile}" -C "${dest_dir}" --strip-components="${strip}"
+    else
+        tar xzf "${tmpfile}" -C "${dest_dir}"
+    fi
+    rm -f "${tmpfile}"
+}
 
 build_zlib() {
     echo "=== Building zlib-${ZLIB_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://zlib.net/zlib-${ZLIB_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    fetch_tarball "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" "${ZLIB_SHA256}" "${BUILD_DIR}"
     pushd "${BUILD_DIR}"/zlib-"${ZLIB_VERSION}"
         env CHOST="${TARGET}" ./configure --static --archs="-fPIC" --prefix="${STAGE_DIR}" --disable-crcvx
         make -j"$(nproc)" install
@@ -27,7 +53,7 @@ build_zlib() {
 
 build_json-c() {
     echo "=== Building json-c-${JSON_C_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://s3.amazonaws.com/json-c_releases/releases/json-c-${JSON_C_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    fetch_tarball "https://s3.amazonaws.com/json-c_releases/releases/json-c-${JSON_C_VERSION}.tar.gz" "${JSON_C_SHA256}" "${BUILD_DIR}"
     pushd "${BUILD_DIR}/json-c-${JSON_C_VERSION}"
         rm -rf build && mkdir -p build && cd build
         cmake -DCMAKE_TOOLCHAIN_FILE="${BUILD_DIR}/cross-${TARGET}.cmake" \
@@ -60,24 +86,24 @@ map_openssl_target() {
 build_openssl() {
     openssl_target=$(map_openssl_target "${BUILD_TARGET}")
     echo "=== Building openssl-${OPENSSL_VERSION} (${openssl_target})..."
-    curl -sLo- "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    fetch_tarball "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" "${OPENSSL_SHA256}" "${BUILD_DIR}"
     pushd "${BUILD_DIR}/openssl-${OPENSSL_VERSION}"
         openssl_cflags="-fPIC -latomic"
         case ${BUILD_TARGET} in
             s390x) openssl_cflags="${openssl_cflags} -march=z10" ;;
             win32)
-                curl -sLo- https://github.com/openssl/openssl/pull/29826.patch | patch -p1
+                curl "${CURL_OPTS[@]}" https://github.com/openssl/openssl/pull/29826.patch | patch -p1
                 ;;
         esac
         env CC=gcc CROSS_COMPILE="${TARGET}-" CFLAGS="${openssl_cflags}" \
-            ./Configure "${openssl_target}" no-ssl3 no-err -DOPENSSL_SMALL_FOOTPRINT --prefix="${STAGE_DIR}" \
-        && make -j"$(nproc)" all > /dev/null && make install_sw
+            ./Configure "${openssl_target}" no-ssl3 no-err no-shared no-tests no-apps no-docs -DOPENSSL_SMALL_FOOTPRINT --prefix="${STAGE_DIR}" \
+        && make -j"$(nproc)" build_libs > /dev/null && make install_dev
     popd
 }
 
 build_libuv() {
     echo "=== Building libuv-${LIBUV_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://dist.libuv.org/dist/v${LIBUV_VERSION}/libuv-v${LIBUV_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    fetch_tarball "https://dist.libuv.org/dist/v${LIBUV_VERSION}/libuv-v${LIBUV_VERSION}.tar.gz" "${LIBUV_SHA256}" "${BUILD_DIR}"
     pushd "${BUILD_DIR}/libuv-v${LIBUV_VERSION}"
         ./autogen.sh
         env CFLAGS=-fPIC ./configure --disable-shared --enable-static --prefix="${STAGE_DIR}" --host="${TARGET}"
@@ -103,7 +129,7 @@ EOF
 
 build_libwebsockets() {
     echo "=== Building libwebsockets-${LIBWEBSOCKETS_VERSION} (${TARGET})..."
-    curl -fSsLo- "https://github.com/warmcat/libwebsockets/archive/v${LIBWEBSOCKETS_VERSION}.tar.gz" | tar xz -C "${BUILD_DIR}"
+    fetch_tarball "https://github.com/warmcat/libwebsockets/archive/v${LIBWEBSOCKETS_VERSION}.tar.gz" "${LIBWEBSOCKETS_SHA256}" "${BUILD_DIR}"
     pushd "${BUILD_DIR}/libwebsockets-${LIBWEBSOCKETS_VERSION}"
         sed -i 's/ websockets_shared//g' cmake/libwebsockets-config.cmake.in
         rm -rf build && mkdir -p build && cd build
@@ -145,12 +171,17 @@ build_libwebsockets() {
 build_ttyd() {
     echo "=== Building ttyd (${TARGET})..."
     rm -rf build && mkdir -p build && cd build
+    cmake_extra=()
+    if [ -n "${TTYD_VERSION_STRING:-}" ]; then
+        cmake_extra+=("-DTTYD_VERSION_STRING=${TTYD_VERSION_STRING}")
+    fi
     cmake -DCMAKE_TOOLCHAIN_FILE="${BUILD_DIR}/cross-${TARGET}.cmake" \
         -DCMAKE_INSTALL_PREFIX="${STAGE_DIR}" \
         -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
         -DCMAKE_C_FLAGS="-Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -flto" \
         -DCMAKE_EXE_LINKER_FLAGS="-static -no-pie -Wl,-s -Wl,-Bsymbolic -Wl,--gc-sections" \
         -DCMAKE_BUILD_TYPE=RELEASE \
+        "${cmake_extra[@]}" \
         ..
     make install
 }
@@ -172,21 +203,30 @@ build() {
     echo "=== Installing toolchain ${ALIAS} (${TARGET})..."
 
     mkdir -p "${CROSS_ROOT}" && export PATH="${PATH}:${CROSS_ROOT}/bin"
-    curl -fSsLo- "${MUSL_CC_URL}/${TARGET}-cross.tgz" | tar xz -C "${CROSS_ROOT}" --strip-components=${COMPONENTS}
+    if [ ! -x "${CROSS_ROOT}/bin/${TARGET}-gcc" ]; then
+        fetch_tarball "${MUSL_CC_URL}/${TARGET}-cross.tgz" "" "${CROSS_ROOT}" "${COMPONENTS}"
+    fi
 
     echo "=== Building target ${ALIAS} (${TARGET})..."
 
-    rm -rf "${STAGE_DIR}" "${BUILD_DIR}"
     mkdir -p "${STAGE_DIR}" "${BUILD_DIR}"
-    export PKG_CONFIG_PATH="${STAGE_DIR}/lib/pkgconfig"
+    export PKG_CONFIG_PATH="${STAGE_DIR}/lib/pkgconfig:${STAGE_DIR}/lib64/pkgconfig"
 
     install_cmake_cross_file ${SYSTEM}
 
-    build_zlib
-    build_json-c
-    build_libuv
-    build_openssl
-    build_libwebsockets
+    if [ ! -f "${STAGE_DIR}/.deps-ready" ]; then
+        rm -rf "${STAGE_DIR}" "${BUILD_DIR}"
+        mkdir -p "${STAGE_DIR}" "${BUILD_DIR}"
+        install_cmake_cross_file ${SYSTEM}
+        build_zlib
+        build_json-c
+        build_libuv
+        build_openssl
+        build_libwebsockets
+        touch "${STAGE_DIR}/.deps-ready"
+    else
+        echo "=== Reusing cached staged dependencies in ${STAGE_DIR}"
+    fi
     build_ttyd
 }
 

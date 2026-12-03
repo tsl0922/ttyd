@@ -11,8 +11,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include "utils.h"
 #include "compat.h"
+#include "utils.h"
+
+#if !defined(_WIN32)
+#include <pwd.h>
+#endif
 
 #ifndef TTYD_VERSION
 #define TTYD_VERSION "unknown"
@@ -27,9 +31,11 @@ extern int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void
 extern int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len);
 
 // websocket protocols
-static const struct lws_protocols protocols[] = {{"http-only", callback_http, sizeof(struct pss_http), 0},
-                                                 {"tty", callback_tty, sizeof(struct pss_tty), 0},
-                                                 {NULL, NULL, 0, 0}};
+static const struct lws_protocols protocols[] = {
+    {.name = "http-only", .callback = callback_http, .per_session_data_size = sizeof(struct pss_http)},
+    {.name = "tty", .callback = callback_tty, .per_session_data_size = sizeof(struct pss_tty)},
+    {.name = NULL},
+};
 
 #ifndef LWS_WITHOUT_EXTENSIONS
 // websocket extensions
@@ -77,6 +83,7 @@ static const struct option options[] = {{"port", required_argument, NULL, 'p'},
                                         {"terminal-type", required_argument, NULL, 'T'},
                                         {"client-option", required_argument, NULL, 't'},
                                         {"check-origin", no_argument, NULL, 'O'},
+                                        {"deny-framing", no_argument, NULL, 'F'},
                                         {"max-clients", required_argument, NULL, 'm'},
                                         {"once", no_argument, NULL, 'o'},
                                         {"exit-no-conn", no_argument, NULL, 'q'},
@@ -85,7 +92,7 @@ static const struct option options[] = {{"port", required_argument, NULL, 'p'},
                                         {"version", no_argument, NULL, 'v'},
                                         {"help", no_argument, NULL, 'h'},
                                         {NULL, 0, 0, 0}};
-static const char *opt_string = "p:i:U:c:H:u:g:s:w:I:b:P:f:6aSC:K:A:Wt:T:Om:oqBd:vh";
+static const char *opt_string = "p:i:U:c:H:u:g:s:w:I:b:P:f:6aSC:K:A:Wt:T:OFm:oqBd:vh";
 
 static void print_help() {
   // clang-format off
@@ -109,6 +116,7 @@ static void print_help() {
           "    -t, --client-option     Send option to client (format: key=value), repeat to add more options\n"
           "    -T, --terminal-type     Terminal type to report, default: xterm-256color\n"
           "    -O, --check-origin      Do not allow websocket connection from different origin\n"
+          "    -F, --deny-framing      Do not allow the web page to be embedded in a frame on another page\n"
           "    -m, --max-clients       Maximum clients to support (default: 0, no limit)\n"
           "    -o, --once              Accept only one client and exit on disconnection\n"
           "    -q, --exit-no-conn      Exit on all clients disconnection\n"
@@ -139,7 +147,7 @@ static void print_help() {
 
 static void print_config() {
   lwsl_notice("tty configuration:\n");
-  if (server->credential != NULL) lwsl_notice("  credential: %s\n", server->credential);
+  if (server->credential != NULL) lwsl_notice("  basic auth: enabled\n");
   lwsl_notice("  start command: %s\n", server->command);
   lwsl_notice("  close signal: %s (%d)\n", server->sig_name, server->sig_code);
   lwsl_notice("  terminal type: %s\n", server->terminal_type);
@@ -152,6 +160,7 @@ static void print_config() {
   }
   if (server->auth_header != NULL) lwsl_notice("  auth header: %s\n", server->auth_header);
   if (server->check_origin) lwsl_notice("  check origin: true\n");
+  if (server->deny_framing) lwsl_notice("  deny framing: true\n");
   if (server->url_arg) lwsl_notice("  allow url arg: true\n");
   if (server->max_clients > 0) lwsl_notice("  max clients: %d\n", server->max_clients);
   if (server->once) lwsl_notice("  once: true\n");
@@ -231,6 +240,7 @@ static void server_free(struct server *ts) {
 }
 
 static void signal_cb(uv_signal_t *watcher, int signum) {
+  (void)signum;
   char sig_name[20];
 
   switch (watcher->signum) {
@@ -267,15 +277,16 @@ static int parse_int(char *name, char *str) {
 static int calc_command_start(int argc, char **argv) {
   // make a copy of argc and argv
   int argc_copy = argc;
-  char **argv_copy = xmalloc(sizeof(char *) * argc);
+  // keep the NULL terminator: getopt may read or permute argv[argc]
+  char **argv_copy = xmalloc(sizeof(char *) * (argc + 1));
   for (int i = 0; i < argc; i++) {
     argv_copy[i] = strdup(argv[i]);
   }
+  argv_copy[argc] = NULL;
 
   // do not print error message for invalid option
   opterr = 0;
-  while (getopt_long(argc_copy, argv_copy, opt_string, options, NULL) != -1)
-    ;
+  while (getopt_long(argc_copy, argv_copy, opt_string, options, NULL) != -1);
 
   int start = argc;
   if (optind < argc) {
@@ -289,7 +300,7 @@ static int calc_command_start(int argc, char **argv) {
   }
 
   // free argv copy
-  for (int i = 0; i < argc; i++) {
+  for (int i = 0; i <= argc; i++) {
     free(argv_copy[i]);
   }
   free(argv_copy);
@@ -323,8 +334,16 @@ int main(int argc, char **argv) {
   info.protocols = protocols;
   info.gid = -1;
   info.uid = -1;
-  info.max_http_header_pool = 16;
+  // A small pool lets a handful of half-sent request headers stall every new
+  // connection until lws times them out; keep headroom and shorten the idle
+  // timeout for an incomplete header.
+  info.max_http_header_pool = 128;
+  info.timeout_secs_ah_idle = 5;
   info.options = LWS_SERVER_OPTION_LIBUV | LWS_SERVER_OPTION_VALIDATE_UTF8 | LWS_SERVER_OPTION_DISABLE_IPV6;
+#ifdef LWS_SERVER_OPTION_NO_LWS_SYSTEM_STATES
+  // ttyd is a server and does not use libwebsockets system state or its captive-portal probe.
+  info.options |= LWS_SERVER_OPTION_NO_LWS_SYSTEM_STATES;
+#endif
 #ifndef LWS_WITHOUT_EXTENSIONS
   info.extensions = extensions;
 #endif
@@ -366,6 +385,9 @@ int main(int argc, char **argv) {
         break;
       case 'O':
         server->check_origin = true;
+        break;
+      case 'F':
+        server->deny_framing = true;
         break;
       case 'm':
         server->max_clients = parse_int("max-clients", optarg);
@@ -446,12 +468,12 @@ int main(int argc, char **argv) {
         break;
       case 'b': {
         char path[128];
-        strncpy(path, optarg, 128);
+        snprintf(path, sizeof(path), "%s", optarg);
         size_t len = strlen(path);
         while (len && path[len - 1] == '/') path[--len] = 0;  // trim trailing /
         if (!len) break;
-#define sc(f)                                  \
-  strncpy(path + len, endpoints.f, 128 - len); \
+#define sc(f)                                                  \
+  snprintf(path + len, sizeof(path) - len, "%s", endpoints.f); \
   endpoints.f = strdup(path);
         sc(ws) sc(index) sc(token) sc(parent)
 #undef sc
@@ -532,6 +554,21 @@ int main(int argc, char **argv) {
     return -1;
   }
 
+#if !defined(_WIN32)
+  // libwebsockets calls initgroups(pw_name, gid) before setuid(). When only
+  // --uid is given, gid is still -1: on Linux initgroups(..., -1) fails with
+  // EINVAL, libwebsockets 4.5.7 ignores that error, never calls setuid() and
+  // ttyd keeps running as root. Derive the primary group so the drop works.
+  if (info.uid != (uid_t)-1 && info.gid == (gid_t)-1) {
+    struct passwd *pw = getpwuid((uid_t)info.uid);
+    if (pw == NULL) {
+      fprintf(stderr, "ttyd: unknown uid: %d\n", info.uid);
+      return -1;
+    }
+    info.gid = (int)pw->pw_gid;
+  }
+#endif
+
   lws_set_log_level(debug_level, NULL);
 
   char server_hdr[128] = "";
@@ -563,6 +600,7 @@ int main(int argc, char **argv) {
 
 #if defined(LWS_OPENSSL_SUPPORT) || defined(LWS_WITH_TLS)
   if (ssl) {
+    server->ssl = true;
     info.ssl_cert_filepath = cert_path;
     info.ssl_private_key_filepath = key_path;
 #ifndef LWS_WITH_MBEDTLS
@@ -620,7 +658,9 @@ int main(int argc, char **argv) {
     uv_signal_start(&signals[i], signal_cb, sig_nums[i]);
   }
 
-  lws_service(context, 0);
+  // Run the foreign libuv loop directly so ttyd works with both libwebsockets 4.x
+  // and 5.1+ (where lws_service() switched to UV_RUN_ONCE).
+  uv_run(server->loop, UV_RUN_DEFAULT);
 
   for (int i = 0; i < sig_count; i++) {
     uv_signal_stop(&signals[i]);

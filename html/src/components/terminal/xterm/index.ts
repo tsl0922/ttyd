@@ -2,7 +2,7 @@ import { bind } from 'decko';
 import type { IDisposable, ITerminalOptions } from '@xterm/xterm';
 import { Terminal } from '@xterm/xterm';
 import { CanvasAddon } from '@xterm/addon-canvas';
-import { ClipboardAddon } from '@xterm/addon-clipboard';
+import { ClipboardAddon, type ClipboardSelectionType, type IClipboardProvider } from '@xterm/addon-clipboard';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -76,8 +76,81 @@ function addEventListener(target: EventTarget, type: string, listener: EventList
     return toDisposable(() => target.removeEventListener(type, listener));
 }
 
+// Copy text using the modern Clipboard API when available, falling back to
+// an offscreen textarea + execCommand('copy') for insecure HTTP origins or
+// async OSC 52 sequences arriving outside a user-gesture window.
+async function copyTextToClipboard(text: string): Promise<boolean> {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            // Fall through to execCommand fallback below.
+        }
+    }
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const ta = document.createElement('textarea');
+    try {
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        return document.execCommand('copy');
+    } catch {
+        return false;
+    } finally {
+        ta.remove();
+        prevActive?.focus({ preventScroll: true });
+    }
+}
+
+// Custom clipboard provider that accepts all OSC 52 write selection types ('c', 'p',
+// etc. — tmux defaults to 'p') while relying on @xterm/addon-clipboard's proper
+// UTF-8 Base64 decoding. Remote clipboard reads (OSC 52 ? queries) are denied
+// to prevent untrusted terminal output from exfiltrating the local clipboard.
+class TtydClipboardProvider implements IClipboardProvider {
+    constructor(private _overlayAddon: OverlayAddon) {}
+
+    async readText(
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        _selection: ClipboardSelectionType
+    ): Promise<string> {
+        return '';
+    }
+
+    async writeText(
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        _selection: ClipboardSelectionType,
+        text: string
+    ): Promise<void> {
+        if (await copyTextToClipboard(text)) {
+            this._overlayAddon.showOverlay('\u2702', 200);
+        }
+    }
+}
+
+// A link must not be able to enable file transfer, suppress the leave-page
+// warning or spoof the title. These stay under the server operator's control
+// (client options from -t are still honoured).
+const URL_BLOCKED_OPTIONS = new Set([
+    'enableZmodem',
+    'enableTrzsz',
+    'enableSixel',
+    'disableLeaveAlert',
+    'disableReconnect',
+    'closeOnDisconnect',
+    'titleFixed',
+]);
+
+// Close codes that should NOT trigger automatic backoff reconnect:
+// 1000: normal exit (e.g. user typed `exit`), 1008: policy/auth rejection,
+// 1009: message too large.
+const NO_AUTO_RECONNECT_CODES = new Set([1000, 1008, 1009]);
+
 export class Xterm {
     private disposables: IDisposable[] = [];
+    private lifecycleDisposables: IDisposable[] = [];
     private textEncoder = new TextEncoder();
     private textDecoder = new TextDecoder();
     private written = 0;
@@ -86,7 +159,8 @@ export class Xterm {
     private terminal: Terminal;
     private fitAddon = new FitAddon();
     private overlayAddon = new OverlayAddon();
-    private clipboardAddon = new ClipboardAddon();
+    // @ts-expect-error: addon .d.ts declares (provider?) but runtime constructor is (base64, provider)
+    private clipboardAddon = new ClipboardAddon(undefined, new TtydClipboardProvider(this.overlayAddon));
     private webLinksAddon = new WebLinksAddon();
     private webglAddon?: WebglAddon;
     private canvasAddon?: CanvasAddon;
@@ -99,8 +173,13 @@ export class Xterm {
     private titleFixed?: string;
     private resizeOverlay = true;
     private reconnect = true;
-    private doReconnect = true;
     private closeOnDisconnect = false;
+    private parent?: HTMLElement;
+
+    private reconnectDelay = 1000;
+    private readonly reconnectMaxDelay = 30000;
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private visibilityHandlerInstalled = false;
 
     private writeFunc = (data: ArrayBuffer) => this.writeData(new Uint8Array(data));
 
@@ -116,6 +195,19 @@ export class Xterm {
         this.disposables.length = 0;
     }
 
+    destroy() {
+        this.dispose();
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        for (const d of this.lifecycleDisposables) {
+            d.dispose();
+        }
+        this.lifecycleDisposables.length = 0;
+        this.visibilityHandlerInstalled = false;
+    }
+
     @bind
     private register<T extends IDisposable>(d: T): T {
         this.disposables.push(d);
@@ -125,6 +217,11 @@ export class Xterm {
     @bind
     public sendFile(files: FileList) {
         this.zmodemAddon?.sendFile(files);
+    }
+
+    @bind
+    public cancelZmodem() {
+        this.zmodemAddon?.cancel();
     }
 
     @bind
@@ -153,8 +250,9 @@ export class Xterm {
 
     @bind
     public open(parent: HTMLElement) {
+        this.parent = parent;
         this.terminal = new Terminal(this.options.termOptions);
-        const { terminal, fitAddon, overlayAddon, clipboardAddon, webLinksAddon } = this;
+        const { terminal, fitAddon, overlayAddon, webLinksAddon } = this;
         window.term = terminal as TtydTerminal;
         window.term.fit = () => {
             this.fitAddon.fit();
@@ -162,11 +260,54 @@ export class Xterm {
 
         terminal.loadAddon(fitAddon);
         terminal.loadAddon(overlayAddon);
-        terminal.loadAddon(clipboardAddon);
+        terminal.loadAddon(this.clipboardAddon);
         terminal.loadAddon(webLinksAddon);
 
         terminal.open(parent);
+        this.syncPageBackground();
+        this.syncViewport();
         fitAddon.fit();
+
+        // Suppress the browser context menu while a terminal app has mouse
+        // tracking enabled (e.g. tmux/vim/htop). Shift+right-click bypasses
+        // suppression to open the browser's native menu.
+        if (terminal.element) {
+            const el = terminal.element;
+            const onContextMenu = (e: MouseEvent) => {
+                if (e.shiftKey) return;
+                if (terminal.modes.mouseTrackingMode !== 'none') {
+                    e.preventDefault();
+                }
+            };
+            el.addEventListener('contextmenu', onContextMenu, { capture: true });
+            this.lifecycleDisposables.push({
+                dispose: () => el.removeEventListener('contextmenu', onContextMenu, { capture: true }),
+            });
+        }
+    }
+
+    @bind
+    private syncPageBackground() {
+        const themeBackground = this.terminal?.options.theme?.background;
+        const color = typeof themeBackground === 'string' && themeBackground !== '' ? themeBackground : '#2b2b2b';
+        document.documentElement.style.backgroundColor = color;
+        document.body.style.backgroundColor = color;
+    }
+
+    @bind
+    private syncViewport() {
+        if (!this.parent) return;
+        const viewport = window.visualViewport;
+        if (viewport) {
+            // Ignore pinch-zoom gestures so we only resize for soft keyboard / orientation changes.
+            if (Math.abs(viewport.scale - 1) > 0.01) return;
+            const offsetTop = Math.max(0, Math.round(viewport.offsetTop));
+            this.parent.style.height = `${Math.round(viewport.height)}px`;
+            this.parent.style.top = `${offsetTop}px`;
+        } else {
+            this.parent.style.height = '';
+            this.parent.style.top = '';
+        }
     }
 
     @bind
@@ -190,16 +331,32 @@ export class Xterm {
         );
         register(
             terminal.onSelectionChange(() => {
-                if (this.terminal.getSelection() === '') return;
-                try {
-                    document.execCommand('copy');
-                } catch (e) {
-                    return;
-                }
-                this.overlayAddon?.showOverlay('\u2702', 200);
+                const selection = this.terminal.getSelection();
+                if (selection === '') return;
+                void copyTextToClipboard(selection).then(ok => {
+                    if (ok) this.overlayAddon?.showOverlay('\u2702', 200);
+                });
             })
         );
-        register(addEventListener(window, 'resize', () => fitAddon.fit()));
+        register(
+            addEventListener(window, 'resize', () => {
+                this.syncViewport();
+                fitAddon.fit();
+            })
+        );
+        if (window.visualViewport) {
+            register(
+                addEventListener(window.visualViewport, 'resize', () => {
+                    this.syncViewport();
+                    fitAddon.fit();
+                })
+            );
+            register(
+                addEventListener(window.visualViewport, 'scroll', () => {
+                    this.syncViewport();
+                })
+            );
+        }
         register(addEventListener(window, 'beforeunload', this.onWindowUnload));
     }
 
@@ -253,7 +410,30 @@ export class Xterm {
         register(addEventListener(socket, 'open', this.onSocketOpen));
         register(addEventListener(socket, 'message', this.onSocketData as EventListener));
         register(addEventListener(socket, 'close', this.onSocketClose as EventListener));
-        register(addEventListener(socket, 'error', () => (this.doReconnect = false)));
+        register(addEventListener(socket, 'error', () => console.log('[ttyd] websocket error (will retry on close)')));
+        this.installVisibilityHandler();
+    }
+
+    @bind
+    private installVisibilityHandler() {
+        if (this.visibilityHandlerInstalled) return;
+        this.visibilityHandlerInstalled = true;
+        // Keep listener on lifecycleDisposables (not per-socket disposables)
+        // so returning to a sleeping tab while awaiting a backoff timer works.
+        this.lifecycleDisposables.push(
+            addEventListener(document, 'visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                const state = this.socket?.readyState;
+                const socketDown = state === undefined || state === WebSocket.CLOSED || state === WebSocket.CLOSING;
+                if (!socketDown || !this.reconnect || this.reconnectTimer === null) return;
+                console.log('[ttyd] tab visible + reconnect pending -> immediate reconnect');
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = null;
+                this.reconnectDelay = 1000;
+                this.overlayAddon.showOverlay('Reconnecting...');
+                this.refreshToken().then(this.connect);
+            })
+        );
     }
 
     @bind
@@ -272,7 +452,11 @@ export class Xterm {
             this.opened = true;
         }
 
-        this.doReconnect = this.reconnect;
+        this.reconnectDelay = 1000;
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         this.initListeners();
         terminal.focus();
     }
@@ -281,21 +465,19 @@ export class Xterm {
     private onSocketClose(event: CloseEvent) {
         console.log(`[ttyd] websocket connection closed with code: ${event.code}`);
 
-        const { refreshToken, connect, doReconnect, overlayAddon } = this;
+        const { refreshToken, connect, overlayAddon } = this;
         overlayAddon.showOverlay('Connection Closed');
         this.dispose();
 
-        // 1000: CLOSE_NORMAL
-        if (event.code !== 1000 && doReconnect) {
-            overlayAddon.showOverlay('Reconnecting...');
-            refreshToken().then(connect);
+        if (!NO_AUTO_RECONNECT_CODES.has(event.code) && this.reconnect) {
+            this.scheduleReconnect();
         } else if (this.closeOnDisconnect) {
             window.close();
         } else {
             const { terminal } = this;
             const keyDispose = terminal.onKey(e => {
-                const event = e.domEvent;
-                if (event.key === 'Enter') {
+                const domEvent = e.domEvent;
+                if (domEvent.key === 'Enter') {
                     keyDispose.dispose();
                     overlayAddon.showOverlay('Reconnecting...');
                     refreshToken().then(connect);
@@ -306,6 +488,21 @@ export class Xterm {
     }
 
     @bind
+    private scheduleReconnect() {
+        if (this.reconnectTimer !== null) return;
+        const delay = this.reconnectDelay;
+        const seconds = Math.round(delay / 100) / 10;
+        this.overlayAddon.showOverlay(`Reconnecting in ${seconds}s...`, Math.min(delay, 2000));
+        console.log(`[ttyd] scheduling reconnect in ${delay}ms`);
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.reconnectMaxDelay);
+            this.overlayAddon.showOverlay('Reconnecting...');
+            this.refreshToken().then(this.connect);
+        }, delay);
+    }
+
+    @bind
     private parseOptsFromUrlQuery(query: string): Preferences {
         const { terminal } = this;
         const { clientOptions } = this.options;
@@ -313,17 +510,31 @@ export class Xterm {
         const queryObj = Array.from(new URLSearchParams(query) as unknown as Iterable<[string, string]>);
 
         for (const [k, queryVal] of queryObj) {
+            if (URL_BLOCKED_OPTIONS.has(k)) {
+                console.warn(`[ttyd] ignoring client option from URL: ${k}`);
+                continue;
+            }
             let v = clientOptions[k];
             if (v === undefined) v = terminal.options[k];
             switch (typeof v) {
                 case 'boolean':
                     prefs[k] = queryVal === 'true' || queryVal === '1';
                     break;
-                case 'number':
+                case 'number': {
+                    const parsed = Number.parseFloat(queryVal);
+                    prefs[k] = Number.isNaN(parsed) ? queryVal : parsed;
+                    break;
+                }
                 case 'bigint':
                     prefs[k] = Number.parseInt(queryVal, 10);
                     break;
                 case 'string':
+                    // The DOM renderer writes fontFamily into a <style>
+                    // block; keep CSS metacharacters out of URL values.
+                    if (k === 'fontFamily' && /[;{}<>\\]/.test(queryVal)) {
+                        console.warn('[ttyd] ignoring invalid fontFamily from URL');
+                        break;
+                    }
                     prefs[k] = queryVal;
                     break;
                 case 'object':
@@ -405,7 +616,6 @@ export class Xterm {
                     if (value) {
                         console.log('[ttyd] Reconnect disabled');
                         this.reconnect = false;
-                        this.doReconnect = false;
                     }
                     break;
                 case 'enableZmodem':
@@ -428,7 +638,6 @@ export class Xterm {
                         console.log('[ttyd] close on disconnect enabled (Reconnect disabled)');
                         this.closeOnDisconnect = true;
                         this.reconnect = false;
-                        this.doReconnect = false;
                     }
                     break;
                 case 'titleFixed':
@@ -462,10 +671,13 @@ export class Xterm {
                     } else {
                         terminal.options[key] = value;
                     }
-                    if (key.indexOf('font') === 0) fitAddon.fit();
                     break;
             }
         }
+        this.syncPageBackground();
+        // Refit once after preferences (fonts, lineHeight, letterSpacing,
+        // rendererType) settle so the initial viewport fills the container.
+        fitAddon.fit();
     }
 
     @bind
@@ -531,5 +743,13 @@ export class Xterm {
             default:
                 break;
         }
+
+        // The new renderer may measure character cells differently from the one the
+        // terminal was fitted with, so fit again once it has drawn; otherwise the
+        // terminal keeps too few (or too many) columns until the window is resized.
+        const disposable = terminal.onRender(() => {
+            disposable.dispose();
+            this.fitAddon.fit();
+        });
     }
 }
