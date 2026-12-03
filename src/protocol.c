@@ -6,13 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "compat.h"
 #include "pty.h"
 #include "server.h"
 #include "utils.h"
-#include "compat.h"
 
 // initial message list
 static char initial_cmds[] = {SET_WINDOW_TITLE, SET_PREFERENCES};
+
+// VULN-1 (security audit): websocket messages are accumulated fragment by
+// fragment; without a cap a client can grow the buffer without bound and
+// exhaust server memory. 1 MiB comfortably covers legitimate INPUT messages
+// (large pastes) while bounding per-connection memory.
+#define MAX_WS_MESSAGE_LEN (1024 * 1024)
 
 static int send_initial_message(struct lws *wsi, int index) {
   unsigned char message[LWS_PRE + 1 + 4096];
@@ -36,16 +42,69 @@ static int send_initial_message(struct lws *wsi, int index) {
   return lws_write(wsi, p, (size_t)n, LWS_WRITE_BINARY);
 }
 
-static json_object *parse_window_size(const char *buf, size_t len, uint16_t *cols, uint16_t *rows) {
+#ifdef TTYD_FUZZING
+#define TTYD_FUZZ_LINKAGE
+#else
+#define TTYD_FUZZ_LINKAGE static
+#endif
+
+static bool parse_u16_field(struct json_object *obj, const char *key, uint16_t *out) {
+  if (out == NULL) return false;
+  struct json_object *o = NULL;
+  if (!json_object_object_get_ex(obj, key, &o)) return false;
+  if (!json_object_is_type(o, json_type_int)) return false;
+  int64_t val = json_object_get_int64(o);
+  if (val < 0 || val > UINT16_MAX) return false;
+  *out = (uint16_t)val;
+  return true;
+}
+
+TTYD_FUZZ_LINKAGE json_object *parse_window_size(const char *buf, size_t len, uint16_t *cols, uint16_t *rows,
+                                                 uint16_t *xpixel, uint16_t *ypixel) {
   json_tokener *tok = json_tokener_new();
   json_object *obj = json_tokener_parse_ex(tok, buf, len);
-  struct json_object *o = NULL;
-
-  if (json_object_object_get_ex(obj, "columns", &o)) *cols = (uint16_t)json_object_get_int(o);
-  if (json_object_object_get_ex(obj, "rows", &o)) *rows = (uint16_t)json_object_get_int(o);
-
   json_tokener_free(tok);
+
+  if (obj == NULL || !json_object_is_type(obj, json_type_object)) {
+    json_object_put(obj);
+    return NULL;
+  }
+
+  parse_u16_field(obj, "columns", cols);
+  parse_u16_field(obj, "rows", rows);
+  parse_u16_field(obj, "xpixel", xpixel);
+  parse_u16_field(obj, "ypixel", ypixel);
+
   return obj;
+}
+
+TTYD_FUZZ_LINKAGE bool check_origin_against_host(const char *origin, const char *host) {
+  if (origin == NULL || origin[0] == '\0' || host == NULL || host[0] == '\0') return false;
+
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", origin);
+
+  const char *prot, *address, *path;
+  int port;
+  if (lws_parse_uri(buf, &prot, &address, &port, &path)) return false;
+
+  // lws_parse_uri strips the brackets from an IPv6 address, which the Host
+  // header keeps, so put them back before comparing.
+  bool ipv6 = strchr(address, ':') != NULL;
+  char origin_host[sizeof(buf) + 8];
+  if (port == 80 || port == 443) {
+    if (ipv6)
+      snprintf(origin_host, sizeof(origin_host), "[%s]", address);
+    else
+      snprintf(origin_host, sizeof(origin_host), "%s", address);
+  } else {
+    if (ipv6)
+      snprintf(origin_host, sizeof(origin_host), "[%s]:%d", address, port);
+    else
+      snprintf(origin_host, sizeof(origin_host), "%s:%d", address, port);
+  }
+
+  return strcasecmp(origin_host, host) == 0;
 }
 
 static bool check_host_origin(struct lws *wsi) {
@@ -54,20 +113,18 @@ static bool check_host_origin(struct lws *wsi) {
   int len = lws_hdr_copy(wsi, buf, (int)sizeof(buf), WSI_TOKEN_ORIGIN);
   if (len <= 0) return false;
 
-  const char *prot, *address, *path;
-  int port;
-  if (lws_parse_uri(buf, &prot, &address, &port, &path)) return false;
-  if (port == 80 || port == 443) {
-    snprintf(buf, sizeof(buf), "%s", address);
-  } else {
-    snprintf(buf, sizeof(buf), "%s:%d", address, port);
-  }
-
   char host_buf[256];
   memset(host_buf, 0, sizeof(host_buf));
   len = lws_hdr_copy(wsi, host_buf, (int)sizeof(host_buf), WSI_TOKEN_HOST);
 
-  return len > 0 && strcasecmp(buf, host_buf) == 0;
+#if defined(LWS_ROLE_H2)
+  // Upstream issue tsl0922/ttyd#1566: HTTP/2 has no Host header (RFC 9113
+  // carries the authority in the :authority pseudo-header), so the check
+  // can never pass for ws-over-h2; fall back to :authority.
+  if (len <= 0) len = lws_hdr_copy(wsi, host_buf, (int)sizeof(host_buf), WSI_TOKEN_HTTP_COLON_AUTHORITY);
+#endif
+
+  return len > 0 && check_origin_against_host(buf, host_buf);
 }
 
 static pty_ctx_t *pty_ctx_init(struct pss_tty *pss) {
@@ -151,11 +208,13 @@ static char **build_env(struct pss_tty *pss) {
   return envp;
 }
 
-static bool spawn_process(struct pss_tty *pss, uint16_t columns, uint16_t rows) {
+static bool spawn_process(struct pss_tty *pss, uint16_t columns, uint16_t rows, uint16_t xpixel, uint16_t ypixel) {
   pty_process *process = process_init((void *)pty_ctx_init(pss), server->loop, build_args(pss), build_env(pss));
   if (server->cwd != NULL) process->cwd = strdup(server->cwd);
   if (columns > 0) process->columns = columns;
   if (rows > 0) process->rows = rows;
+  if (xpixel > 0) process->xpixel = xpixel;
+  if (ypixel > 0) process->ypixel = ypixel;
   if (pty_spawn(process, process_read_cb, process_exit_cb) != 0) {
     lwsl_err("pty_spawn: %d (%s)\n", errno, strerror(errno));
     process_free(process);
@@ -177,23 +236,48 @@ static void wsi_output(struct lws *wsi, pty_buf_t *buf) {
   memcpy(ptr + 1, buf->base, buf->len);
   size_t n = buf->len + 1;
 
-  if (lws_write(wsi, (unsigned char *)ptr, n, LWS_WRITE_BINARY) < n) {
+  int written = lws_write(wsi, (unsigned char *)ptr, n, LWS_WRITE_BINARY);
+  if (written < 0 || (size_t)written < n) {
     lwsl_err("write OUTPUT to WS\n");
   }
 
   free(message);
 }
 
+// 1 = a valid Basic credential, 0 = header present but wrong, -1 = no header
+static int basic_credential_state(struct lws *wsi) {
+  if (server->credential == NULL) return -1;
+  int total = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_AUTHORIZATION);
+  if (total <= 0) return -1;
+  if (total < 7) return 0;
+  // Size the copy from the header: lws_hdr_copy returns -1 for a value that
+  // does not fit, and a long credential must not look like a missing header.
+  char *buf = xmalloc((size_t)total + 1);
+  int n = lws_hdr_copy(wsi, buf, total + 1, WSI_TOKEN_HTTP_AUTHORIZATION);
+  bool ok = n >= 7 && strncasecmp(buf, "Basic ", 6) == 0 && !strcmp(buf + 6, server->credential);
+  free(buf);
+  return ok ? 1 : 0;
+}
+
 static bool check_auth(struct lws *wsi, struct pss_tty *pss) {
   if (server->auth_header != NULL) {
-    return lws_hdr_custom_copy(wsi, pss->user, sizeof(pss->user), server->auth_header, strlen(server->auth_header)) > 0;
+    // Proxy headers can be long JWTs; size the copy dynamically and truncate
+    // only the TTYD_USER value.
+    size_t name_len = strlen(server->auth_header);
+    int value_len = lws_hdr_custom_length(wsi, server->auth_header, (int)name_len);
+    if (value_len <= 0) return false;
+    char *value = xmalloc((size_t)value_len + 1);
+    int n = lws_hdr_custom_copy(wsi, value, value_len + 1, server->auth_header, (int)name_len);
+    if (n > 0) snprintf(pss->user, sizeof(pss->user), "%s", value);
+    free(value);
+    return n > 0;
   }
 
-  if (server->credential != NULL) {
-    char buf[256];
-    size_t n = lws_hdr_copy(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_AUTHORIZATION);
-    return n >= 7 && strstr(buf, "Basic ") && !strcmp(buf + 6, server->credential);
-  }
+  // Reject a present-but-wrong Authorization header immediately. If the header
+  // is absent (e.g. Safari/WebKit WebSocket upgrades, #1437/#1578/#1580),
+  // allow the handshake and require a valid AuthToken in JSON_DATA before
+  // sending initial messages or spawning the PTY (#1599).
+  if (server->credential != NULL) return basic_credential_state(wsi) != 0;
 
   return true;
 }
@@ -215,11 +299,11 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       }
       if (!check_auth(wsi, pss)) return 1;
 
-      n = lws_hdr_copy(wsi, pss->path, sizeof(pss->path), WSI_TOKEN_GET_URI);
+      int path_len = lws_hdr_copy(wsi, pss->path, sizeof(pss->path), WSI_TOKEN_GET_URI);
 #if defined(LWS_ROLE_H2)
-      if (n <= 0) n = lws_hdr_copy(wsi, pss->path, sizeof(pss->path), WSI_TOKEN_HTTP_COLON_PATH);
+      if (path_len <= 0) path_len = lws_hdr_copy(wsi, pss->path, sizeof(pss->path), WSI_TOKEN_HTTP_COLON_PATH);
 #endif
-      if (strncmp(pss->path, endpoints.ws, n) != 0) {
+      if (path_len <= 0 || strcmp(pss->path, endpoints.ws) != 0) {
         lwsl_warn("refuse to serve WS client for illegal ws path: %s\n", pss->path);
         return 1;
       }
@@ -237,6 +321,9 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       pss->authenticated = false;
       pss->wsi = wsi;
       pss->lws_close_status = LWS_CLOSE_STATUS_NOSTATUS;
+      // A valid Basic credential at the handshake is enough for non-browser
+      // clients; the AuthToken flow is only needed when the header was absent.
+      if (server->credential != NULL && basic_credential_state(wsi) == 1) pss->authenticated = true;
 
       if (server->url_arg) {
         while (lws_hdr_copy_fragment(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_URI_ARGS, n++) > 0) {
@@ -255,6 +342,15 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       break;
 
     case LWS_CALLBACK_SERVER_WRITEABLE:
+      if (pss->lws_close_status > LWS_CLOSE_STATUS_NOSTATUS) {
+        lws_close_reason(wsi, pss->lws_close_status, NULL, 0);
+        return 1;
+      }
+
+      // The initial title/preferences messages contain the configured command
+      // line; never send them to an unauthenticated connection.
+      if (server->credential != NULL && !pss->authenticated) return 0;
+
       if (!pss->initialized) {
         if (pss->initial_cmd_index == sizeof(initial_cmds)) {
           pss->initialized = true;
@@ -271,11 +367,6 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         break;
       }
 
-      if (pss->lws_close_status > LWS_CLOSE_STATUS_NOSTATUS) {
-        lws_close_reason(wsi, pss->lws_close_status, NULL, 0);
-        return 1;
-      }
-
       if (pss->pty_buf != NULL) {
         wsi_output(wsi, pss->pty_buf);
         pty_buf_free(pss->pty_buf);
@@ -285,6 +376,23 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       break;
 
     case LWS_CALLBACK_RECEIVE:
+      // VULN-14 (security audit): a zero-length first fragment makes
+      // xmalloc(0) return NULL, and reading buffer[0] below would crash the
+      // whole process. An empty fragment contributes nothing: ignore it.
+      if (len == 0) return 0;
+
+      // VULN-1 (security audit): bound the accumulated message size; close
+      // with "message too big" instead of letting the buffer grow unbounded.
+      if (len > MAX_WS_MESSAGE_LEN || (pss->buffer != NULL && pss->len + len > MAX_WS_MESSAGE_LEN)) {
+        lwsl_warn("WS message too large (max %d bytes), closing connection\n", MAX_WS_MESSAGE_LEN);
+        if (pss->buffer != NULL) {
+          free(pss->buffer);
+          pss->buffer = NULL;
+          pss->len = 0;
+        }
+        lws_close_reason(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE, NULL, 0);
+        return -1;
+      }
       if (pss->buffer == NULL) {
         pss->buffer = xmalloc(len);
         pss->len = len;
@@ -319,29 +427,54 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
           break;
         case RESIZE_TERMINAL:
           if (pss->process == NULL) break;
-          json_object_put(
-              parse_window_size(pss->buffer + 1, pss->len - 1, &pss->process->columns, &pss->process->rows));
-          pty_resize(pss->process);
+          uint16_t r_cols = pss->process->columns;
+          uint16_t r_rows = pss->process->rows;
+          uint16_t r_xpixel = 0;
+          uint16_t r_ypixel = 0;
+          json_object *resize_obj =
+              parse_window_size(pss->buffer + 1, pss->len - 1, &r_cols, &r_rows, &r_xpixel, &r_ypixel);
+          if (resize_obj != NULL) {
+            pss->process->columns = r_cols;
+            pss->process->rows = r_rows;
+            pss->process->xpixel = r_xpixel;
+            pss->process->ypixel = r_ypixel;
+            json_object_put(resize_obj);
+            pty_resize(pss->process);
+          }
           break;
         case PAUSE:
           pty_pause(pss->process);
           break;
         case RESUME:
-          pty_resume(pss->process);
+          // Do not re-arm the PTY read while the previous chunk is still
+          // waiting for LWS_CALLBACK_SERVER_WRITEABLE: process_read_cb would
+          // overwrite pss->pty_buf, leaking (and losing) that chunk. A client
+          // that never reads its socket can otherwise grow server memory
+          // without bound by alternating RESUME frames with PTY output.
+          if (pss->pty_buf == NULL) pty_resume(pss->process);
           break;
         case JSON_DATA:
           if (pss->process != NULL) break;
           uint16_t columns = 0;
           uint16_t rows = 0;
-          json_object *obj = parse_window_size(pss->buffer, pss->len, &columns, &rows);
-          if (server->credential != NULL) {
+          uint16_t xpixel = 0;
+          uint16_t ypixel = 0;
+          json_object *obj = parse_window_size(pss->buffer, pss->len, &columns, &rows, &xpixel, &ypixel);
+          if (obj == NULL) {
+            if (server->credential != NULL && !pss->authenticated) {
+              lws_close_reason(wsi, LWS_CLOSE_STATUS_POLICY_VIOLATION, NULL, 0);
+              return -1;
+            }
+            break;
+          }
+          if (server->credential != NULL && !pss->authenticated) {
             struct json_object *o = NULL;
             if (json_object_object_get_ex(obj, "AuthToken", &o)) {
               const char *token = json_object_get_string(o);
               if (token != NULL && !strcmp(token, server->credential))
                 pss->authenticated = true;
               else
-                lwsl_warn("WS authentication failed with token: %s\n", token);
+                lwsl_warn("WS authentication failed\n");
             }
             if (!pss->authenticated) {
               json_object_put(obj);
@@ -350,10 +483,10 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
             }
           }
           json_object_put(obj);
-          if (!spawn_process(pss, columns, rows)) return 1;
+          if (!spawn_process(pss, columns, rows, xpixel, ypixel)) return 1;
           break;
         default:
-          lwsl_warn("ignored unknown message type: %c\n", command);
+          lwsl_warn("ignored unknown message type: %d\n", (int)(unsigned char)command);
           break;
       }
 
@@ -373,6 +506,7 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       for (int i = 0; i < pss->argc; i++) {
         free(pss->args[i]);
       }
+      free(pss->args);
 
       if (pss->process != NULL) {
         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;

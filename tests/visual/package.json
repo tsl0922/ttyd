@@ -1,0 +1,14 @@
+{
+  "name": "ttyd-visual-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Standalone Playwright visual and browser regression suite for ttyd",
+  "scripts": {
+    "test": "playwright test",
+    "test:update": "playwright test --update-snapshots"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@types/node": "^22.0.0"
+  }
+}

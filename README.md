@@ -28,15 +28,30 @@ ttyd is a simple command-line tool for sharing terminal over the web.
 
 - Install with [Homebrew](http://brew.sh): `brew install ttyd`
 - Install with [MacPorts](https://www.macports.org): `sudo port install ttyd`
+- [Build self-contained binary from source](docs/macos-build.md) (`./scripts/macos-build.sh`)
 
-## Install on Linux
+## Install on Linux & BSD
 
 - Install on Debian/Ubuntu: `sudo apt install ttyd`
-- Install the snap: `sudo snap install ttyd --classic`
+- Install on Arch Linux: `sudo pacman -S ttyd`
+- Install on Fedora: `sudo dnf install ttyd`
+- Install on Alpine Linux (`community` repo): `doas apk add ttyd`
+- Install on Void Linux: `sudo xbps-install ttyd`
+- Install on Gentoo: `emerge -a www-apps/ttyd`
 - Install on OpenWrt: `opkg install ttyd`
-- Install on Gentoo: clone the [repo](https://bitbucket.org/mgpagano/ttyd/src/master) and follow the directions [here](https://wiki.gentoo.org/wiki/Custom_repository#Creating_a_local_repository).
-- Install with [Homebrew](https://docs.brew.sh/Homebrew-on-Linux) : `brew install ttyd`
+- Install on FreeBSD: `sudo pkg install ttyd`
+- Install on OpenBSD: `doas pkg_add ttyd`
+- Install the snap: `sudo snap install ttyd --classic`
+- Install with [Homebrew](https://docs.brew.sh/Homebrew-on-Linux): `brew install ttyd`
 - Precompiled static binaries: download from the [releases](https://github.com/tsl0922/ttyd/releases) page
+- Build from source (Fedora):
+  ```bash
+  sudo dnf install -y git gcc make cmake libuv-devel libwebsockets-devel json-c-devel openssl-devel zlib-devel
+  git clone --depth 1 https://github.com/tsl0922/ttyd.git
+  cd ttyd && mkdir build && cd build
+  cmake ..
+  make -j"$(nproc)" && sudo make install
+  ```
 
 ## Install on Windows
 
@@ -68,6 +83,7 @@ OPTIONS:
     -t, --client-option     Send option to client (format: key=value), repeat to add more options
     -T, --terminal-type     Terminal type to report, default: xterm-256color
     -O, --check-origin      Do not allow websocket connection from different origin
+    -F, --deny-framing      Do not allow the web page to be embedded in a frame on another page
     -m, --max-clients       Maximum clients to support (default: 0, no limit)
     -o, --once              Accept only one client and exit on disconnection
     -q, --exit-no-conn      Exit on all clients disconnection

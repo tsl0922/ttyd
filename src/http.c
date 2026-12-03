@@ -11,12 +11,25 @@ enum { AUTH_OK, AUTH_FAIL, AUTH_ERROR };
 static char *html_cache = NULL;
 static size_t html_cache_len = 0;
 
+// With --deny-framing, tell the browser not to render the response inside a
+// frame, so another page can't overlay the terminal and pass the user's
+// keystrokes through.
+static int add_frame_headers(struct lws *wsi, unsigned char **p, unsigned char *end) {
+  if (!server->deny_framing) return 0;
+  static const char xfo[] = "DENY";
+  static const char csp[] = "frame-ancestors 'none'";
+  return lws_add_http_header_by_name(wsi, (unsigned char *)"x-frame-options:", (unsigned char *)xfo, (int)strlen(xfo),
+                                     p, end) ||
+         lws_add_http_header_by_name(wsi, (unsigned char *)"content-security-policy:", (unsigned char *)csp,
+                                     (int)strlen(csp), p, end);
+}
+
 static int send_unauthorized(struct lws *wsi, unsigned int code, enum lws_token_indexes header) {
   unsigned char buffer[1024 + LWS_PRE], *p, *end;
   p = buffer + LWS_PRE;
   end = p + sizeof(buffer) - LWS_PRE;
 
-  if (lws_add_http_header_status(wsi, code, &p, end) ||
+  if (lws_add_http_header_status(wsi, code, &p, end) || add_frame_headers(wsi, &p, end) ||
       lws_add_http_header_by_token(wsi, header, (unsigned char *)"Basic realm=\"ttyd\"", 18, &p, end) ||
       lws_add_http_header_content_length(wsi, 0, &p, end) || lws_finalize_http_header(wsi, &p, end) ||
       lws_write(wsi, buffer + LWS_PRE, p - (buffer + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0)
@@ -26,12 +39,13 @@ static int send_unauthorized(struct lws *wsi, unsigned int code, enum lws_token_
 }
 
 static int check_auth(struct lws *wsi, struct pss_http *pss) {
+  (void)pss;
   if (server->auth_header != NULL) {
     if (lws_hdr_custom_length(wsi, server->auth_header, strlen(server->auth_header)) > 0) return AUTH_OK;
     return send_unauthorized(wsi, HTTP_STATUS_PROXY_AUTH_REQUIRED, WSI_TOKEN_HTTP_PROXY_AUTHENTICATE);
   }
 
-  if(server->credential != NULL) {
+  if (server->credential != NULL) {
     char buf[256];
     int len = lws_hdr_copy(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_AUTHORIZATION);
     if (len >= 7 && strstr(buf, "Basic ")) {
@@ -95,11 +109,26 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
   unsigned char buffer[4096 + LWS_PRE], *p, *end;
   char buf[256];
   bool done = false;
+  bool head = false;
 
   switch (reason) {
+    case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
+      if (server->ssl && !lws_is_ssl(wsi)) {
+        lwsl_warn("refuse HTTP upgrade over non-SSL connection while SSL is enabled.\n");
+        return -1;
+      }
+      break;
+
     case LWS_CALLBACK_HTTP:
       access_log(wsi, (const char *)in);
       snprintf(pss->path, sizeof(pss->path), "%s", (const char *)in);
+      {
+        char *uri;
+        int uri_len;
+        head = lws_http_get_uri_and_method(wsi, &uri, &uri_len) == LWSHUMETH_HEAD;
+        (void)uri;
+        (void)uri_len;
+      }
       switch (check_auth(wsi, pss)) {
         case AUTH_OK:
           break;
@@ -116,13 +145,15 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
       if (strcmp(pss->path, endpoints.token) == 0) {
         const char *credential = server->credential != NULL ? server->credential : "";
         size_t n = snprintf(buf, sizeof(buf), "{\"token\": \"%s\"}", credential);
-        if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) ||
+        if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) || add_frame_headers(wsi, &p, end) ||
             lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE,
                                          (unsigned char *)"application/json;charset=utf-8", 30, &p, end) ||
             lws_add_http_header_content_length(wsi, (unsigned long)n, &p, end) ||
             lws_finalize_http_header(wsi, &p, end) ||
             lws_write(wsi, buffer + LWS_PRE, p - (buffer + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0)
           return 1;
+
+        if (head) goto try_to_reuse;
 
         pss->buffer = pss->ptr = strdup(buf);
         pss->len = n;
@@ -132,7 +163,7 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
       // redirects `/base-path` to `/base-path/`
       if (strcmp(pss->path, endpoints.parent) == 0) {
-        if (lws_add_http_header_status(wsi, HTTP_STATUS_FOUND, &p, end) ||
+        if (lws_add_http_header_status(wsi, HTTP_STATUS_FOUND, &p, end) || add_frame_headers(wsi, &p, end) ||
             lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_LOCATION, (unsigned char *)endpoints.index,
                                          (int)strlen(endpoints.index), &p, end) ||
             lws_add_http_header_content_length(wsi, 0, &p, end) || lws_finalize_http_header(wsi, &p, end) ||
@@ -148,12 +179,14 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
       const char *content_type = "text/html";
       if (server->index != NULL) {
-        int n = lws_serve_http_file(wsi, server->index, content_type, NULL, 0);
+        if (add_frame_headers(wsi, &p, end)) return 1;
+        int n = lws_serve_http_file(wsi, server->index, content_type, (const char *)buffer + LWS_PRE,
+                                    (int)(p - (buffer + LWS_PRE)));
         if (n < 0 || (n > 0 && lws_http_transaction_completed(wsi))) return 1;
       } else {
         char *output = (char *)index_html;
         size_t output_len = index_html_len;
-        if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) ||
+        if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) || add_frame_headers(wsi, &p, end) ||
             lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE, (const unsigned char *)content_type, 9, &p,
                                          end))
           return 1;
@@ -172,6 +205,8 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
             lws_finalize_http_header(wsi, &p, end) ||
             lws_write(wsi, buffer + LWS_PRE, p - (buffer + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0)
           return 1;
+
+        if (head) goto try_to_reuse;
 
         pss->buffer = pss->ptr = output;
         pss->len = output_len;
@@ -217,7 +252,8 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
       goto try_to_reuse;
 #if (defined(LWS_OPENSSL_SUPPORT) || defined(LWS_WITH_TLS)) && !defined(LWS_WITH_MBEDTLS)
     case LWS_CALLBACK_OPENSSL_PERFORM_CLIENT_CERT_VERIFICATION:
-      if (!len || (SSL_get_verify_result((SSL *)in) != X509_V_OK)) {
+      // len is preverify_ok; the SSL verification result is not final in this callback.
+      if (!len) {
         int err = X509_STORE_CTX_get_error((X509_STORE_CTX *)user);
         int depth = X509_STORE_CTX_get_error_depth((X509_STORE_CTX *)user);
         const char *msg = X509_verify_cert_error_string(err);

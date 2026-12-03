@@ -28,7 +28,7 @@ typedef void (*pty_exit_cb)(pty_process *);
 
 struct pty_process_ {
   int pid, exit_code, exit_signal;
-  uint16_t columns, rows;
+  uint16_t columns, rows, xpixel, ypixel;
 #ifdef _WIN32
   STARTUPINFOEXW si;
   HPCON pty;
@@ -37,6 +37,9 @@ struct pty_process_ {
 #else
   pid_t pty;
   uv_thread_t tid;
+  uv_timer_t *reconnect_timer;
+  int reconnect_attempts;
+  bool reconnecting;
 #endif
   char **argv;
   char **envp;

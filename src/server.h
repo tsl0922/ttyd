@@ -76,11 +76,13 @@ struct server {
   bool url_arg;            // allow client to send cli arguments in URL
   bool writable;           // whether clients to write to the TTY
   bool check_origin;       // whether allow websocket connection from different origin
+  bool ssl;                // whether SSL is enabled
+  bool deny_framing;       // whether forbid browsers to render pages in a frame
   int max_clients;         // maximum clients to support
   bool once;               // whether accept only one client and exit on disconnection
   bool exit_no_conn;       // whether exit on all clients disconnection
   char socket_path[255];   // UNIX domain socket path
   char terminal_type[30];  // terminal type to report
 
-  uv_loop_t *loop;         // the libuv event loop
+  uv_loop_t *loop;  // the libuv event loop
 };
