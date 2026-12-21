@@ -85,6 +85,9 @@ static void write_cb(uv_write_t *req, int unused) {
 pty_process *process_init(void *ctx, uv_loop_t *loop, char *argv[], char *envp[]) {
   pty_process *process = xmalloc(sizeof(pty_process));
   memset(process, 0, sizeof(pty_process));
+#ifndef _WIN32
+  process->pty = -1;
+#endif
   process->ctx = ctx;
   process->loop = loop;
   process->argv = argv;
@@ -99,21 +102,42 @@ bool process_running(pty_process *process) {
   return process != NULL && process->pid > 0 && uv_kill(process->pid, 0) == 0;
 }
 
+void pty_close(pty_process *process) {
+  if (process == NULL) return;
+  if (process->in != NULL) {
+    uv_close((uv_handle_t *) process->in, close_cb);
+    process->in = NULL;
+  }
+  if (process->out != NULL) {
+    uv_read_stop((uv_stream_t *) process->out);
+    uv_close((uv_handle_t *) process->out, close_cb);
+    process->out = NULL;
+  }
+#ifdef _WIN32
+  if (process->pty != NULL) {
+    pClosePseudoConsole(process->pty);
+    process->pty = NULL;
+  }
+#else
+  if (process->pty >= 0) {
+    close(process->pty);
+    process->pty = -1;
+  }
+#endif
+}
+
 void process_free(pty_process *process) {
   if (process == NULL) return;
+  pty_close(process);
 #ifdef _WIN32
   if (process->si.lpAttributeList != NULL) {
     DeleteProcThreadAttributeList(process->si.lpAttributeList);
     free(process->si.lpAttributeList);
   }
-  if (process->pty != NULL) pClosePseudoConsole(process->pty);
   if (process->handle != NULL) CloseHandle(process->handle);
 #else
-  close(process->pty);
-  uv_thread_join(&process->tid);
+  if (process->pid > 0) uv_thread_join(&process->tid);
 #endif
-  if (process->in != NULL) uv_close((uv_handle_t *) process->in, close_cb);
-  if (process->out != NULL) uv_close((uv_handle_t *) process->out, close_cb);
   if (process->argv != NULL) free(process->argv);
   if (process->cwd != NULL) free(process->cwd);
   char **p = process->envp;
@@ -122,20 +146,20 @@ void process_free(pty_process *process) {
 }
 
 void pty_pause(pty_process *process) {
-  if (process == NULL) return;
+  if (process == NULL || process->out == NULL) return;
   if (process->paused) return;
   uv_read_stop((uv_stream_t *) process->out);
 }
 
 void pty_resume(pty_process *process) {
-  if (process == NULL) return;
+  if (process == NULL || process->out == NULL) return;
   if (!process->paused) return;
   process->out->data = process;
   uv_read_start((uv_stream_t *) process->out, alloc_cb, read_cb);
 }
 
 int pty_write(pty_process *process, pty_buf_t *buf) {
-  if (process == NULL) {
+  if (process == NULL || process->in == NULL) {
     pty_buf_free(buf);
     return UV_ESRCH;
   }
@@ -149,9 +173,11 @@ bool pty_resize(pty_process *process) {
   if (process == NULL) return false;
   if (process->columns <= 0 || process->rows <= 0) return false;
 #ifdef _WIN32
+  if (process->pty == NULL) return false;
   COORD size = {(int16_t) process->columns, (int16_t) process->rows};
   return pResizePseudoConsole(process->pty, size) == S_OK;
 #else
+  if (process->pty < 0) return false;
   struct winsize size = {process->rows, process->columns, 0, 0};
   return ioctl(process->pty, TIOCSWINSZ, &size) == 0;
 #endif
