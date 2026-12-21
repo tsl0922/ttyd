@@ -376,8 +376,8 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
 
       if (pss->process != NULL) {
         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;
+        pty_close(pss->process);
         if (process_running(pss->process)) {
-          pty_pause(pss->process);
           lwsl_notice("killing process, pid: %d\n", pss->process->pid);
           pty_kill(pss->process, server->sig_code);
         }
